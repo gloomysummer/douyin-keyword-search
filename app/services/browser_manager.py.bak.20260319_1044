@@ -1,0 +1,240 @@
+import asyncio
+import logging
+import random
+import os
+import subprocess
+import platform
+from typing import Optional
+from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+
+from app.core.config import config
+
+logger = logging.getLogger(__name__)
+
+
+def _detect_system_proxy() -> Optional[str]:
+    """
+    自动检测代理配置，兼容有代理（本地 Mac）和无代理（OpenClaw 服务器）两种环境。
+    优先级：BROWSER_PROXY 环境变量 > 系统代理（macOS） > 无代理（直连）
+    """
+    # 1. 优先从环境变量读取
+    proxy = os.getenv("BROWSER_PROXY") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or os.getenv("ALL_PROXY")
+    if proxy:
+        logger.info(f"从环境变量检测到代理: {proxy}")
+        return proxy
+
+    # 2. macOS：尝试从 networksetup 读取 Wi-Fi/Ethernet 代理
+    if platform.system() == "Darwin":
+        try:
+            for iface in ("Wi-Fi", "Ethernet"):
+                result = subprocess.run(
+                    ["networksetup", "-getsecurewebproxy", iface],
+                    capture_output=True, text=True, timeout=5
+                )
+                if result.returncode == 0 and "Enabled: Yes" in result.stdout:
+                    lines = result.stdout.strip().split("\n")
+                    info = {}
+                    for line in lines:
+                        if ":" in line:
+                            k, v = line.split(":", 1)
+                            info[k.strip()] = v.strip()
+                    server = info.get("Server", "")
+                    port = info.get("Port", "")
+                    if server and port:
+                        proxy_url = f"http://{server}:{port}"
+                        logger.info(f"从 {iface} 系统设置检测到代理: {proxy_url}")
+                        return proxy_url
+        except Exception as e:
+            logger.debug(f"检测 macOS 系统代理失败: {e}")
+
+    # 3. 无代理，直连
+    logger.info("未检测到代理配置，将直连访问")
+    return None
+
+
+class BrowserManager:
+    """持久化浏览器管理"""
+
+    # 保活间隔（秒），默认30分钟访问一次抖音首页刷新cookies
+    KEEPALIVE_INTERVAL = int(os.getenv("KEEPALIVE_INTERVAL", "1800"))
+
+    def __init__(self):
+        self.browser: Optional[Browser] = None
+        self.context: Optional[BrowserContext] = None
+        self.page: Optional[Page] = None
+        self.playwright = None
+        self._lock = asyncio.Lock()
+        self._initialized = False
+        self._keepalive_task: Optional[asyncio.Task] = None
+
+    async def initialize(self):
+        async with self._lock:
+            if self._initialized:
+                return
+            try:
+                self.playwright = await async_playwright().start()
+                user_data_dir = os.path.abspath(config.USER_DATA_DIR)
+                os.makedirs(user_data_dir, exist_ok=True)
+
+                # 检测代理
+                proxy_url = _detect_system_proxy()
+                proxy_config = {"server": proxy_url} if proxy_url else None
+                if proxy_config:
+                    logger.info(f"浏览器将使用代理: {proxy_url}")
+
+                # 持久化上下文，保持登录态
+                self.context = await self.playwright.chromium.launch_persistent_context(
+                    user_data_dir=user_data_dir,
+                    headless=config.BROWSER_HEADLESS,
+                    proxy=proxy_config,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-dev-shm-usage",
+                        f"--window-size={config.BROWSER_WIDTH},{config.BROWSER_HEIGHT}",
+                    ],
+                    viewport={"width": config.BROWSER_WIDTH, "height": config.BROWSER_HEIGHT},
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                )
+                # 部分 Playwright 版本的持久化上下文有 browser 属性，谨慎赋值
+                try:
+                    self.browser = self.context.browser
+                except Exception:
+                    self.browser = None
+
+                self.page = await self.context.new_page()
+                self._initialized = True
+                logger.info("浏览器初始化成功（持久化用户数据目录：%s）", user_data_dir)
+                asyncio.create_task(self._background_load_page())
+                # 启动登录态保活定时器
+                self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+            except Exception as e:
+                logger.error(f"浏览器初始化失败: {e}")
+                await self._do_cleanup()
+                raise
+
+    async def _background_load_page(self):
+        try:
+            await self.load_initial_page()
+        except Exception as e:
+            logger.warning(f"后台预加载失败: {e}，将在首个任务时重试")
+
+    async def load_initial_page(self):
+        try:
+            await self.page.goto(config.DOUYIN_BASE_URL, wait_until="domcontentloaded", timeout=60000)
+            await self.random_delay(2, 4)
+            await asyncio.sleep(3)
+        except Exception as e:
+            logger.error(f"预加载页面失败: {e}")
+            logger.warning("预加载失败但服务继续运行")
+
+    async def _keepalive_loop(self):
+        """定时访问抖音首页，刷新 cookies 保持登录态不过期"""
+        logger.info("登录态保活已启动，间隔 %d 秒", self.KEEPALIVE_INTERVAL)
+        while True:
+            try:
+                await asyncio.sleep(self.KEEPALIVE_INTERVAL)
+                if not self._initialized or not self.page or self.page.is_closed():
+                    continue
+                logger.info("[保活] 访问抖音首页刷新登录态...")
+                await self.page.goto(
+                    config.DOUYIN_BASE_URL,
+                    wait_until="domcontentloaded",
+                    timeout=30000
+                )
+                await self.random_delay(1, 3)
+                logger.info("[保活] 登录态刷新完成")
+            except asyncio.CancelledError:
+                logger.info("[保活] 定时任务已取消")
+                break
+            except Exception as e:
+                logger.warning(f"[保活] 刷新登录态失败: {e}，下次重试")
+
+    async def get_page(self) -> Page:
+        if not self._initialized:
+            await self.initialize()
+        if await self.is_page_unresponsive():
+            logger.warning("页面无响应，尝试刷新")
+            await self.refresh_page()
+        return self.page
+
+    async def is_page_unresponsive(self) -> bool:
+        try:
+            if not self.page:
+                return True
+            if self.page.is_closed():
+                return True
+            await self.page.title()
+            return False
+        except Exception:
+            return True
+
+    async def refresh_page(self):
+        try:
+            if self.page and not self.page.is_closed():
+                await self.page.reload()
+                await self.random_delay()
+                logger.info("页面刷新成功")
+        except Exception as e:
+            logger.error(f"页面刷新失败: {e}")
+            await self.restart_browser()
+
+    async def restart_browser(self):
+        logger.info("重启浏览器...")
+        await self.cleanup()
+        await self.initialize()
+        logger.info("浏览器重启完成")
+
+    async def random_delay(self, min_delay: Optional[float] = None, max_delay: Optional[float] = None):
+        min_d = min_delay or config.MIN_DELAY
+        max_d = max_delay or config.MAX_DELAY
+        await asyncio.sleep(random.uniform(min_d, max_d))
+
+    async def take_screenshot(self) -> bytes:
+        page = await self.get_page()
+        return await page.screenshot()
+
+    async def cleanup(self):
+        try:
+            if not self._lock.locked():
+                async with self._lock:
+                    await self._do_cleanup()
+            else:
+                await self._do_cleanup()
+        except Exception as e:
+            logger.error(f"清理资源时出错: {e}")
+
+    async def _do_cleanup(self):
+        try:
+            # 取消保活定时器
+            if self._keepalive_task and not self._keepalive_task.done():
+                self._keepalive_task.cancel()
+                try:
+                    await self._keepalive_task
+                except asyncio.CancelledError:
+                    pass
+                self._keepalive_task = None
+            if self.page and not self.page.is_closed():
+                await self.page.close()
+            if self.context:
+                await self.context.close()
+            if self.playwright:
+                await self.playwright.stop()
+            self.page = None
+            self.context = None
+            self.browser = None
+            self.playwright = None
+            self._initialized = False
+            logger.info("浏览器资源清理完成")
+        except Exception as e:
+            logger.error(f"执行清理时出错: {e}")
+
+    async def __aenter__(self):
+        await self.initialize()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.cleanup()
+
+
+browser_manager = BrowserManager()

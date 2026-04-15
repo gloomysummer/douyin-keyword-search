@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>抖音关键词搜索面板</title>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <style>
+    :root {
+      --bg: linear-gradient(135deg, #0f172a, #111827 55%, #0b1224);
+      --card: rgba(255, 255, 255, 0.06);
+      --card-border: rgba(255, 255, 255, 0.15);
+      --accent: #38bdf8;
+      --accent-2: #a855f7;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'Space Grotesk', 'Segoe UI', sans-serif;
+      display: flex;
+      justify-content: center;
+      padding: 32px 16px 48px;
+    }
+    .shell { width: min(1100px, 95vw); }
+    header {
+      margin-bottom: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    header h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: 0.3px; }
+    header p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+    .pill {
+      padding: 8px 12px;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      border-radius: 999px;
+      font-size: 13px;
+      color: var(--text);
+    }
+    .grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+    .row-two { display: grid; grid-template-columns: 320px 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 900px) { .row-two { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      padding: 20px;
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(8px);
+    }
+    .card h3 { margin: 0 0 12px; font-size: 18px; font-weight: 600; }
+    .label { font-size: 13px; color: var(--muted); margin-bottom: 6px; display: block; letter-spacing: 0.2px; }
+    .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+    .row-full { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; margin-bottom: 12px; }
+    .file-wrap { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: center; padding: 0; }
+    .file-btn {
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px solid rgba(56, 189, 248, 0.5);
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #0b1224;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+      cursor: pointer;
+      text-align: center;
+      box-shadow: 0 8px 24px rgba(56, 189, 248, 0.35);
+    }
+    .file-name {
+      padding: 12px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text);
+      font-size: 14px;
+      min-height: 48px;
+      display: flex;
+      align-items: center;
+    }
+    input {
+      flex: 1; min-width: 240px; padding: 12px 12px; border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.2); background: rgba(255, 255, 255, 0.06);
+      color: var(--text); font-size: 14px; outline: none; transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      min-width: 16px;
+      padding: 0;
+      margin: 0;
+      border-radius: 4px;
+      accent-color: var(--accent);
+      box-shadow: none;
+    }
+    input:focus { border-color: rgba(56, 189, 248, 0.7); box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.2); }
+    button {
+      padding: 12px 16px; border-radius: 10px; border: 1px solid rgba(56, 189, 248, 0.5);
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #0b1224; font-weight: 600; letter-spacing: 0.2px; cursor: pointer;
+      transition: transform 0.12s ease, box-shadow 0.12s ease; box-shadow: 0 8px 24px rgba(56, 189, 248, 0.35);
+    }
+    button:hover { transform: translateY(-1px); }
+    button:active { transform: translateY(0); }
+    pre {
+      background: #0b1021; color: #e0e6ff; padding: 12px; border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.1); max-height: 280px; overflow: auto;
+      font-size: 13px; line-height: 1.4;
+    }
+    .hint { font-size: 12px; color: var(--muted); margin-top: -6px; margin-bottom: 10px; }
+    .info { display:inline-block;width:18px;height:18px;border-radius:50%;background:rgba(255,255,255,0.12);color:var(--text);text-align:center;line-height:18px;font-size:12px;margin-left:6px;cursor:default; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div>
+        <h1>抖音关键词搜索面板</h1>
+        <p>提交关键词入队，后台浏览器自动搜索并将标题写入本地 jsonl，可检索历史结果</p>
+      </div>
+      <div class="pill">票据团队出品</div>
+    </header>
+
+    <div class="grid">
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <h3 style="margin:0;">提交搜索任务</h3>
+          <button onclick="togglePause()" id="pauseBtn" style="margin:0;">暂停</button>
+        </div>
+        <label class="label" for="keyword">关键词</label>
+        <div class="row-full">
+          <input id="keyword" type="text" placeholder="例如：青岛胶州湾 理财票" />
+          <button onclick="submitSearch()">提交</button>
+        </div>
+        <div class="row" style="margin-top:2px;">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);">
+            <input id="includeAuthorProfile" type="checkbox" style="min-width:auto;flex:none;" />
+            补抓作者公开信息（粉丝、简介手机号优先，否则拼接置顶封面识别）
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);">
+            <input id="includeAuthorIpLocation" type="checkbox" style="min-width:auto;flex:none;" />
+            结果中保留 IP 属地字段
+          </label>
+        </div>
+        <div class="row-full" style="margin-top:4px;">
+          <div class="file-wrap">
+            <label for="excelFile" class="file-btn">选择文件</label>
+            <div class="file-name" id="excelName">未选择任何文件</div>
+            <input type="file" id="excelFile" accept=".xlsx,.xls" style="display:none;" onchange="updateFileName()" />
+          </div>
+          <button onclick="importExcel()">导入Excel</button>
+        </div>
+        <div class="hint">将关键词加入队列，后台 Playwright 浏览器会执行搜索并写入本地 jsonl。</div>
+        <div id="search-result"></div>
+      </div>
+
+      <div class="row-two">
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <h3 style="margin:0;">已采集关键词</h3>
+          <button onclick="fetchKeywords()" style="margin:0;">刷新</button>
+        </div>
+        <label class="label" for="kwListFilter">搜索关键词</label>
+        <div class="row">
+          <input id="kwListFilter" type="text" placeholder="模糊过滤已有关键词" />
+        </div>
+        <div class="hint">双击关键词可直接查询其历史结果</div>
+        <div id="keyword-list" style="max-height:400px;overflow:auto;"></div>
+      </div>
+      <div class="card">
+        <h3>搜索历史结果（按关键词模糊） <span class="info" title="调用 /results/search，仅按关键词匹配，返回 {keyword, data:[{title, nickname, published_at}]}。">?</span></h3>
+        <label class="label" for="kwFilter">任务关键词</label>
+        <div class="row">
+          <input id="kwFilter" type="text" placeholder="输入关键词模糊匹配，空则返回最新" />
+          <button onclick="searchSaved()">搜索</button>
+        </div>
+          <div id="saved-result"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // 计算接口前缀：优先 ?base=，否则从路径推断（适配 nginx 子路径，如 /dy_search_kd/ui）
+    (function() {
+      const paramsBase = new URLSearchParams(location.search).get('base');
+      if (paramsBase) {
+        window.BASE = paramsBase;
+        return;
+      }
+      const path = window.location.pathname;
+      let inferred = '';
+      if (path.includes('/ui')) {
+        inferred = path.slice(0, path.indexOf('/ui'));
+      } else if (path.includes('/static')) {
+        inferred = path.slice(0, path.indexOf('/static'));
+      }
+      window.BASE = inferred || '';
+    })();
+    const BASE = window.BASE;
+
+    function render(target, data) {
+      document.getElementById(target).innerHTML = '<pre>' + JSON.stringify(data, null, 2) + '</pre>';
+    }
+
+    async function submitSearch() {
+      const keyword = document.getElementById('keyword').value.trim();
+      if (!keyword) { alert('请输入关键词'); return; }
+      await submitKeyword(keyword);
+    }
+
+    async function submitKeyword(keyword) {
+      const res = await fetch(`${BASE}/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          keyword,
+          include_author_profile: document.getElementById('includeAuthorProfile').checked,
+          include_author_ip_location: document.getElementById('includeAuthorIpLocation').checked
+        })
+      });
+      const data = await res.json();
+      render('search-result', data);
+      if (data && data.success) {
+        setStatus('任务已提交，正在采集中...', true);
+        fetchKeywords();
+      } else {
+        setStatus('提交失败，请重试', false);
+      }
+    }
+
+    async function importExcel() {
+      const fileInput = document.getElementById('excelFile');
+      if (!fileInput.files || !fileInput.files[0]) {
+        alert('请选择Excel文件');
+        return;
+      }
+      try {
+        const arrayBuffer = await fileInput.files[0].arrayBuffer();
+        const workbook = XLSX.read(arrayBuffer, { type: 'array' });
+        const sheetName = workbook.SheetNames[0];
+        const sheet = workbook.Sheets[sheetName];
+        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+        if (!rows || rows.length === 0) {
+          alert('表格为空');
+          return;
+        }
+        let startRow = 0;
+        const firstCell = (rows[0][0] || '').toString();
+        if (firstCell.includes('企业名称') || firstCell.includes('承兑人')) {
+          startRow = 1;
+        }
+        const keywords = [];
+        for (let i = startRow; i < rows.length; i++) {
+          const cell = (rows[i][0] || '').toString().trim();
+          if (cell) keywords.push(cell);
+        }
+        if (keywords.length === 0) {
+          alert('未找到有效关键词');
+          return;
+        }
+        setStatus(`开始批量提交 ${keywords.length} 个关键词...`, true);
+        for (const kw of keywords) {
+          await submitKeyword(kw);
+          await new Promise(r => setTimeout(r, 500)); // 防抖
+        }
+        setStatus(`批量提交完成，共提交 ${keywords.length} 个关键词`, true);
+        fetchKeywords();
+      } catch (err) {
+        console.error(err);
+        alert('导入失败，请检查文件格式');
+      }
+    }
+
+    function updateFileName() {
+      const fileInput = document.getElementById('excelFile');
+      const nameEl = document.getElementById('excelName');
+      if (fileInput.files && fileInput.files[0]) {
+        nameEl.textContent = fileInput.files[0].name;
+      } else {
+        nameEl.textContent = '未选择任何文件';
+      }
+    }
+
+    async function searchSaved(keywordOverride) {
+      const kwInput = document.getElementById('kwFilter');
+      if (keywordOverride) kwInput.value = keywordOverride;
+      const kw = encodeURIComponent(kwInput.value.trim());
+      const url = `${BASE}/results/search?keyword=${kw}&limit=100`;
+      const res = await fetch(url);
+      const data = await res.json();
+      renderSaved(data);
+    }
+
+    async function fetchKeywords() {
+      const kw = encodeURIComponent(document.getElementById('kwListFilter').value.trim());
+      const url = `${BASE}/results/keywords?keyword=${kw}&limit=200`;
+      const res = await fetch(url);
+      const data = await res.json();
+      renderKeywords(data);
+    }
+
+    async function togglePause() {
+      try {
+        const status = await fetchQueueStatus();
+        const paused = status && status.paused;
+        const endpoint = paused ? `${BASE}/queue/resume` : `${BASE}/queue/pause`;
+        await fetch(endpoint, { method: 'POST' });
+        updatePauseButton(!paused);
+      } catch (e) {
+        console.error(e);
+        alert('暂停/恢复失败');
+      }
+    }
+
+    async function fetchQueueStatus() {
+      const res = await fetch(`${BASE}/queue/status`);
+      return await res.json();
+    }
+
+    function updatePauseButton(paused) {
+      const btn = document.getElementById('pauseBtn');
+      if (!btn) return;
+      btn.textContent = paused ? '恢复' : '暂停';
+      btn.style.background = paused ? 'linear-gradient(135deg,#f59e0b,#f97316)' : 'linear-gradient(135deg, var(--accent), var(--accent-2))';
+    }
+
+    function renderKeywords(resp) {
+      const container = document.getElementById('keyword-list');
+      if (!resp || !resp.data || resp.data.length === 0) {
+        container.innerHTML = '<pre>无关键词</pre>';
+        return;
+      }
+      let html = '<div style="display:flex;flex-direction:column;gap:6px;">';
+      resp.data.forEach(kw => {
+        html += `<div ondblclick="searchSaved('${kw}')"
+                   style="padding:10px;border-radius:10px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);cursor:pointer;">
+                  ${kw}
+                </div>`;
+      });
+      html += '</div>';
+      container.innerHTML = html;
+    }
+
+    function renderSaved(resp) {
+      const container = document.getElementById('saved-result');
+      if (!resp || !resp.data || resp.data.length === 0) {
+        container.innerHTML = '<pre>无结果</pre>';
+        return;
+      }
+      let html = '';
+      resp.data.forEach(rec => {
+        html += `<div style="margin-bottom:12px;padding:10px;border:1px solid rgba(255,255,255,0.08);border-radius:10px;background:rgba(255,255,255,0.03);">
+          <div style="font-weight:600;margin-bottom:6px;">关键词：${rec.keyword || '（空）'}</div>`;
+        if (rec.data && rec.data.length) {
+          html += '<div style="display:flex;flex-direction:column;gap:6px;">';
+          rec.data.forEach(item => {
+            html += `<div style="padding:8px;border-radius:8px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.25);">
+              <div style="font-weight:600;color:#e5e7eb;">${item.title || '（无标题）'}</div>
+              <div style="font-size:12px;color:#9ca3af;margin-top:4px;">@${item.nickname || '未知'} · ${item.published_at || '时间未知'}</div>
+            </div>`;
+          });
+          html += '</div>';
+        } else {
+          html += '<div style="color:#9ca3af;">无标题数据</div>';
+        }
+        html += `</div>`;
+      });
+      container.innerHTML = html;
+    }
+    // 初始化加载关键词列表
+    fetchKeywords();
+    // 轮询刷新关键词列表
+    setInterval(fetchKeywords, 15000);
+    // 初始化暂停按钮状态
+    fetchQueueStatus().then(status => updatePauseButton(status && status.paused));
+
+    function setStatus(msg, ok=true) {
+      const el = document.getElementById('search-result');
+      el.innerHTML = `<div style="padding:10px;border-radius:10px;background:${ok ? 'rgba(56,189,248,0.1)' : 'rgba(248,113,113,0.15)'};border:1px solid ${ok ? 'rgba(56,189,248,0.4)' : 'rgba(248,113,113,0.5)'};color:#e5e7eb;">${msg}</div>`;
+    }
+  </script>
+</body>
+</html>

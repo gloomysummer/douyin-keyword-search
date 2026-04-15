@@ -1,0 +1,12 @@
+.env
+.env.backup
+browser_data/
+browser_data_verify_nj/
+browser_state.json
+data/
+__pycache__/
+*.pyc
+*.log
+.venv/
+.DS_Store
+tmp/

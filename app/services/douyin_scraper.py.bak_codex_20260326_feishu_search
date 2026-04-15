@@ -1,0 +1,568 @@
+import asyncio
+import logging
+import re
+import time
+from typing import List, Optional, Set, Dict
+from playwright.async_api import Page
+
+from app.core.config import config
+from app.services.browser_manager import browser_manager
+from app.services.captcha_solver import captcha_solver
+
+logger = logging.getLogger(__name__)
+
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_TIME_KEYWORDS = (
+    "刚刚",
+    "分钟前",
+    "秒前",
+    "小时前",
+    "天前",
+    "周前",
+    "月前",
+    "年前",
+    "昨天",
+    "前天",
+    "今天",
+)
+_DATE_PATTERNS = (
+    re.compile(r"^\d{1,2}月\d{1,2}日$"),
+    re.compile(r"^\d{4}年\d{1,2}月\d{1,2}日$"),
+    re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$"),
+)
+_DURATION_RE = re.compile(r"^\d{1,2}:\d{2}$")
+_METRIC_RE = re.compile(r"^\d+(?:\.\d+)?万?$")
+
+
+def _normalize_text(text: str) -> str:
+    if not text:
+        return ""
+    text = (
+        text.replace("\u00a0", " ")
+        .replace("\xa0", " ")
+        .replace("•", "·")
+        .replace("\u2022", "·")
+    )
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _clean_published_at(text: str) -> str:
+    t = _normalize_text(text)
+    return t.lstrip("·").strip()
+
+
+def _looks_like_published_at(text: str) -> bool:
+    t = _clean_published_at(text)
+    if not t:
+        return False
+    # 过滤视频时长（如 01:21）
+    if ":" in t:
+        return False
+    if any(k in t for k in _TIME_KEYWORDS):
+        return True
+    return any(p.match(t) for p in _DATE_PATTERNS)
+
+
+def _clean_nickname(text: str) -> str:
+    t = _normalize_text(text)
+    if t.startswith("@"):
+        t = t[1:].strip()
+    return t
+
+
+def _looks_like_nickname(text: str) -> bool:
+    t = _clean_nickname(text)
+    if not t:
+        return False
+    if len(t) > 30:
+        return False
+    # 过滤视频时长（如 01:21）
+    if ":" in t:
+        return False
+    if _looks_like_published_at(t):
+        return False
+    if "http://" in t or "https://" in t:
+        return False
+    return True
+
+
+def _parse_nickname_and_time(text: str) -> Dict[str, Optional[str]]:
+    """从一段文本里同时解析 nickname / published_at（兼容“@昵称 · 时间”或拆分节点的场景）"""
+    t = _normalize_text(text)
+    if not t:
+        return {"nickname": None, "published_at": None}
+
+    parts = [p.strip() for p in t.split("·") if p.strip()]
+    nickname: Optional[str] = None
+    published_at: Optional[str] = None
+
+    for part in parts or [t]:
+        if not published_at and _looks_like_published_at(part):
+            published_at = _clean_published_at(part)
+            continue
+
+        if nickname:
+            continue
+
+        if _looks_like_nickname(part) or "@" in part:
+            candidate = _clean_nickname(part)
+            if candidate and not _looks_like_published_at(candidate):
+                nickname = candidate
+
+    return {"nickname": nickname, "published_at": published_at}
+
+
+class DouyinScraper:
+    """抖音搜索爬虫"""
+
+    def __init__(self):
+        self.collected_data: Set[str] = set()
+
+    async def _get_waterfall_item_ids(self, page: Page) -> Set[str]:
+        selectors = [
+            '#waterFallScrollContainer [id^="waterfall_item_"]',
+            '[id^="waterfall_item_"]',
+        ]
+        for sel in selectors:
+            try:
+                ids = await page.eval_on_selector_all(sel, "els => els.map(e => e.id).filter(Boolean)")
+                if ids:
+                    return set(ids)
+            except Exception:
+                continue
+        return set()
+
+    async def _blur_active_element(self, page: Page) -> None:
+        try:
+            await page.evaluate("() => document.activeElement && document.activeElement.blur && document.activeElement.blur()")
+        except Exception:
+            return
+
+    async def search_keyword(self, keyword: str) -> List[Dict[str, str]]:
+        try:
+            logger.info(f"开始搜索关键词: {keyword}")
+            # 去重只应在一次任务内生效，避免跨关键词/重复提交导致“采集为0”
+            self.collected_data.clear()
+            page = await browser_manager.get_page()
+
+            await self.clear_search_input(page)
+            login_required = await captcha_solver.check_login_required(page)
+            if login_required:
+                raise Exception("需要登录抖音账号")
+
+            search_url = config.get_search_url(keyword)
+            logger.info(f"导航到搜索页面: {search_url}")
+            await page.goto(search_url, wait_until="domcontentloaded", timeout=60000)
+            await browser_manager.random_delay()
+
+            captcha_success = await captcha_solver.detect_and_solve_captcha(page)
+            if not captcha_success:
+                raise Exception("验证码处理失败")
+
+            await self.wait_for_search_results(page)
+            await self.apply_latest_filter(page)
+
+            all_results: List[Dict[str, str]] = []
+            page_count = 0
+            while page_count < config.MAX_PAGES:
+                logger.info(f"采集第 {page_count + 1} 页数据")
+                page_results = await self.scrape_current_page(page)
+                all_results.extend(page_results)
+
+                # “翻页”本质是向下滚动触发懒加载：不依赖卡片数量/scrollHeight（可能虚拟列表不变），强制滚动到下一屏
+                if page_count < config.MAX_PAGES - 1:
+                    moved = await self.next_page(page)
+                    if not moved:
+                        logger.info("滚动后未检测到新内容，可能已到底，提前结束")
+                        break
+                    await browser_manager.random_delay(1, 2)
+                page_count += 1
+
+            logger.info(f"搜索完成，共采集到 {len(all_results)} 条数据")
+            return all_results
+        except Exception as e:
+            logger.error(f"搜索关键词失败: {keyword}, 错误: {e}")
+            raise
+
+    async def wait_for_search_results(self, page: Page):
+        try:
+            await page.wait_for_selector('#waterFallScrollContainer', timeout=config.BROWSER_TIMEOUT)
+            await browser_manager.random_delay(2, 4)
+            await page.wait_for_selector('.search-result-card', timeout=config.BROWSER_TIMEOUT)
+            logger.info("搜索结果加载完成")
+        except Exception as e:
+            logger.error(f"等待搜索结果超时: {e}")
+            if await page.query_selector('iframe[src*="verifycenter"]'):
+                captcha_success = await captcha_solver.detect_and_solve_captcha(page)
+                if not captcha_success:
+                    raise Exception("验证码处理失败")
+                await page.wait_for_selector('.search-result-card', timeout=15000)
+            else:
+                raise
+
+    async def apply_latest_filter(self, page: Page):
+        try:
+            logger.info("应用最新发布筛选...")
+            filter_button = await page.wait_for_selector('.jjU9T0dQ', timeout=10000)
+            await filter_button.hover()
+            await browser_manager.random_delay(1, 2)
+            await page.wait_for_selector('.AZGfZJ4J', timeout=5000)
+            latest_button = page.locator('span[data-index1="0"][data-index2="1"]')
+            await latest_button.click()
+            await browser_manager.random_delay(2, 4)
+            logger.info("最新发布筛选应用成功")
+        except Exception as e:
+            logger.error(f"应用筛选失败: {e}")
+
+    async def clear_search_input(self, page: Page):
+        try:
+            logger.info("清空搜索输入框...")
+            search_input = await page.wait_for_selector('input[type="search"], input[placeholder*="搜索"]', timeout=10000)
+            await search_input.click()
+            await search_input.fill("")
+            await browser_manager.random_delay(0.5, 1)
+        except Exception as e:
+            logger.warning(f"清空搜索输入框失败: {e}")
+
+    async def scrape_current_page(self, page: Page) -> List[Dict[str, str]]:
+        results: List[Dict[str, str]] = []
+        try:
+            await page.wait_for_selector('#waterFallScrollContainer', timeout=config.BROWSER_TIMEOUT)
+            await page.wait_for_selector(
+                '.search-result-card, [data-e2e="search_result_card"], div[class*="Card"]',
+                timeout=config.BROWSER_TIMEOUT
+            )
+            await browser_manager.random_delay(2, 3)
+
+            selectors = [
+                '.search-result-card',
+                '[data-e2e="search_result_card"]',
+                '.OzFRcJWs',
+                '.DYVideoContainer',
+                'div[class*="Card"]',
+                'div[data-e2e*="card"]'
+            ]
+
+            all_cards = []
+            for selector in selectors:
+                cards = await page.query_selector_all(selector)
+                if cards:
+                    logger.info(f"选择器 '{selector}' 找到 {len(cards)} 个元素")
+                    all_cards.extend(cards)
+                    break
+
+            if not all_cards:
+                logger.info("未找到卡片，尝试直接查找标题元素")
+                all_cards = await page.query_selector_all('.d1M9CJkV, [class*="title"], [class*="Title"]')
+
+            unique_cards = []
+            seen_cards = set()
+            for card in all_cards:
+                cid = id(card)
+                if cid not in seen_cards:
+                    seen_cards.add(cid)
+                    unique_cards.append(card)
+
+            logger.info(f"当前页面找到 {len(unique_cards)} 个搜索结果")
+
+            for card in unique_cards:
+                item = await self.extract_item(card)
+                if item and item.get("title"):
+                    dedup_key = f"{item.get('title')}|{item.get('nickname')}"
+                    if dedup_key not in self.collected_data:
+                        results.append(item)
+                        self.collected_data.add(dedup_key)
+
+            logger.info(f"当前页面采集到 {len(results)} 条新数据")
+            return results
+        except Exception as e:
+            logger.error(f"采集当前页面数据失败: {e}")
+            return await self.scrape_current_page_fallback(page)
+
+    async def extract_item(self, card) -> Optional[Dict[str, str]]:
+        """提取标题、用户昵称、发布时间"""
+        title: Optional[str] = None
+        title_selectors = [
+            '.d1M9CJkV',
+            '.BjLsdJMi',  # 新版标题（web.txt）
+            '.vqtFIVjM',  # 另一版标题（旧 web.txt）
+            '[class*="title"]',
+            '[class*="Title"]',
+            '.Q13_HEtf',  # 搜索结果卡片标题（新版类名）
+            'h1', 'h2', 'h3', 'h4',
+            'a[title]',
+            'span[class*="text"]'
+        ]
+        for sel in title_selectors:
+            try:
+                el = await card.query_selector(sel)
+                if el:
+                    text = await el.inner_text()
+                    if text and text.strip() and len(text.strip()) > 3:
+                        title = text.strip()
+                        break
+            except Exception:
+                continue
+        if not title:
+            title = await self.extract_title_by_content(card)
+        if not title:
+            return None
+
+        nickname = await self.extract_nickname(card)
+        published_at = await self.extract_published_at(card)
+        if not nickname or not published_at:
+            fallback = await self.extract_author_time_by_content(card)
+            nickname = nickname or fallback.get("nickname")
+            published_at = published_at or fallback.get("published_at")
+        return {
+            "title": title,
+            "nickname": nickname or "",
+            "published_at": published_at or ""
+        }
+
+    async def extract_nickname(self, card) -> Optional[str]:
+        selectors = [
+            '.VikzymRj',  # 新版作者昵称（web.txt）
+            '.Yw1ttXGj .YebDknhI',  # 新版作者行（包含@与昵称）
+            '.i1udsuGn',  # 旧版作者昵称
+            '.WldPmwm5',  # 新版作者昵称（web.txt 另一种结构）
+            '.ZZUGohYq',
+            '[class*="Nick"]',
+            '[data-e2e*="user"]',
+            '.uBfaS6Hq .ZZUGohYq',
+            '[data-e2e="search-user-avatar"] + *',
+            '.VqGyTjMv',  # 新版作者昵称
+            '.wQmTGKZt span:last-child'
+        ]
+        for sel in selectors:
+            try:
+                el = await card.query_selector(sel)
+                if el:
+                    text = await el.inner_text()
+                    parsed = _parse_nickname_and_time(text)
+                    if parsed.get("nickname"):
+                        return parsed["nickname"]
+                    candidate = _clean_nickname(text)
+                    if candidate and _looks_like_nickname(candidate):
+                        return candidate
+            except Exception:
+                continue
+        try:
+            author = await card.get_attribute('data-author')
+            if author:
+                return author.strip().lstrip('@')
+        except Exception:
+            pass
+        return None
+
+    async def extract_published_at(self, card) -> Optional[str]:
+        selectors = [
+            '.wTD2qIyI',  # 新版时间（web.txt）
+            '.Yw1ttXGj > span:last-child',  # 新版作者行最后一个span
+            '.dO8W7uoF',  # 新版时间（web.txt 另一种结构）
+            '.RY_wFBXl > span:last-child',  # 新版作者行最后一个span（另一种结构）
+            '.Dp8LSWfW',
+            '[class*="time"]',
+            'time',
+            '.uBfaS6Hq span:last-child',
+            '.eK1bT2_i',
+            '.nyZkyKb_ span:last-child'
+        ]
+        for sel in selectors:
+            try:
+                el = await card.query_selector(sel)
+                if el:
+                    text = await el.inner_text()
+                    parsed = _parse_nickname_and_time(text)
+                    if parsed.get("published_at"):
+                        return parsed["published_at"]
+                    candidate = _clean_published_at(text)
+                    if candidate and _looks_like_published_at(candidate):
+                        return candidate
+            except Exception:
+                continue
+        return None
+
+    async def extract_title_by_content(self, card) -> Optional[str]:
+        """兜底：按内容挑最长的文本段作为标题"""
+        try:
+            texts = []
+            nodes = await card.query_selector_all("*")
+            for node in nodes:
+                try:
+                    txt = await node.inner_text()
+                except Exception:
+                    continue
+                if not txt:
+                    continue
+                t = _normalize_text(txt)
+                # 排除过短，避免“图文/赞/时长”等误判
+                if len(t) < 4:
+                    continue
+                # 排除视频时长（如 00:37）
+                if _DURATION_RE.match(t):
+                    continue
+                # 排除纯数值（点赞/观看数等，如 458 / 56.1万）
+                if _METRIC_RE.match(t):
+                    continue
+                # 排除“作者行”或“纯时间”
+                parsed = _parse_nickname_and_time(t)
+                if parsed.get("published_at") and ("@" in t or parsed.get("nickname")):
+                    continue
+                if _looks_like_published_at(t):
+                    continue
+
+                # 太长的文本截断参与排序（避免某些节点把整张卡片文本拼起来）
+                if len(t) > 400:
+                    t = t[:400]
+                texts.append(t)
+            if not texts:
+                return None
+            texts.sort(key=len, reverse=True)
+            return texts[0][:200]
+        except Exception:
+            return None
+
+    async def extract_author_time_by_content(self, card) -> Dict[str, Optional[str]]:
+        """兜底：从作者行文本拆分昵称与时间"""
+        result = {"nickname": None, "published_at": None}
+        try:
+            candidates = await card.query_selector_all(
+                ".Yw1ttXGj, .YebDknhI, .VikzymRj, .wTD2qIyI, .RY_wFBXl, .IvLiGVmV, .WldPmwm5, .dO8W7uoF, .nyZkyKb_, .uBfaS6Hq, [class*='Nick'], [class*='author'], [class*='User'], [class*='user']"
+            )
+            using_broad_scan = False
+            if not candidates:
+                candidates = await card.query_selector_all("div, span")
+                using_broad_scan = True
+            for el in candidates:
+                try:
+                    txt = await el.inner_text()
+                except Exception:
+                    continue
+                if not txt:
+                    continue
+                t = _normalize_text(txt)
+                if len(t) > 80:
+                    continue
+
+                parsed = _parse_nickname_and_time(t)
+                if not result["published_at"] and parsed.get("published_at"):
+                    result["published_at"] = parsed["published_at"]
+
+                if not result["nickname"] and parsed.get("nickname"):
+                    # 广泛扫描时更保守，避免把“图文/赞/观看数”等误判为昵称
+                    if using_broad_scan and "@" not in t:
+                        continue
+                    result["nickname"] = parsed["nickname"]
+                if result["nickname"] and result["published_at"]:
+                    break
+        except Exception:
+            pass
+        return result
+
+    async def scrape_current_page_fallback(self, page: Page) -> List[Dict[str, str]]:
+        results: List[Dict[str, str]] = []
+        try:
+            logger.info("使用备用数据采集方法")
+            await page.wait_for_timeout(3000)
+            title_selectors = ['.d1M9CJkV', '[class*="title"]', 'a[title]', 'span[title]', 'div[title]']
+            for selector in title_selectors:
+                elements = await page.query_selector_all(selector)
+                for element in elements:
+                    text = None
+                    try:
+                        text = await element.inner_text()
+                    except Exception:
+                        text = await element.get_attribute('title') or await element.get_attribute('aria-label')
+                    if text and text.strip() and len(text.strip()) > 3:
+                        text_clean = text.strip()
+                        if text_clean not in self.collected_data:
+                            results.append({"title": text_clean, "nickname": "", "published_at": ""})
+                            self.collected_data.add(text_clean)
+            logger.info(f"备用方法采集到 {len(results)} 条数据")
+            return results
+        except Exception as e:
+            logger.error(f"备用采集方法也失败: {e}")
+            return []
+
+    async def check_has_more(self, page: Page) -> bool:
+        """通过多次下滚判断是否还有更多内容，不再立即因提示文案停止"""
+        try:
+            # 兼容虚拟列表：卡片数量可能不变，但 waterfall_item 的集合会变化
+            before_ids = await self._get_waterfall_item_ids(page)
+            moved = await self.next_page(page)
+            if not moved:
+                return False
+            after_ids = await self._get_waterfall_item_ids(page)
+            return bool(after_ids and after_ids != before_ids)
+        except Exception as e:
+            logger.debug(f"检查是否有更多数据时出错: {e}")
+            return True
+
+    async def next_page(self, page: Page) -> bool:
+        try:
+            logger.info("翻到下一页（滚动加载）...")
+            before_ids = await self._get_waterfall_item_ids(page)
+            await self._blur_active_element(page)
+
+            max_attempts = 6
+            for attempt in range(1, max_attempts + 1):
+                # 1) 尝试滚动窗口（部分页面用 window 作为滚动容器）
+                try:
+                    await page.evaluate("(ratio) => window.scrollBy(0, Math.floor(window.innerHeight * ratio))", 0.9)
+                except Exception:
+                    pass
+
+                # 2) 再尝试 Space/PageDown（你原本预期的翻页方式）
+                try:
+                    await page.keyboard.press("Space")
+                except Exception:
+                    pass
+                try:
+                    await page.keyboard.press("PageDown")
+                except Exception:
+                    pass
+
+                # 3) 兜底：鼠标滚轮（更容易命中自定义滚动容器）
+                try:
+                    await page.mouse.wheel(0, int(config.BROWSER_HEIGHT * 0.9))
+                except Exception:
+                    pass
+
+                # 等待懒加载/虚拟列表更新
+                end_time = time.monotonic() + max(2.0, float(config.SCROLL_DELAY) + 1.0)
+                changed = False
+                while time.monotonic() < end_time:
+                    await asyncio.sleep(0.25)
+                    after_ids = await self._get_waterfall_item_ids(page)
+                    if after_ids and after_ids != before_ids:
+                        changed = True
+                        break
+
+                if changed:
+                    logger.info("翻页成功")
+                    return True
+
+                logger.debug("翻页尝试 %s/%s：未检测到新内容，继续滚动", attempt, max_attempts)
+
+            logger.info("翻页后未检测到新内容，可能已到底")
+            return False
+        except Exception as e:
+            logger.error(f"翻页失败: {e}")
+            return False
+
+    async def load_more_results(self, page: Page):
+        try:
+            # 保留为“轻量预滚动”：触发一小段下滚，帮助加载首屏更多卡片（避免一次性滚到底导致漏采）
+            await self._blur_active_element(page)
+            try:
+                await page.evaluate("() => window.scrollBy(0, Math.floor(window.innerHeight * 0.3))")
+            except Exception:
+                pass
+            await page.wait_for_timeout(int(max(1, config.SCROLL_DELAY) * 300))
+        except Exception as e:
+            logger.debug(f'加载更多结果时出错: {e}')
+
+
+douyin_scraper = DouyinScraper()

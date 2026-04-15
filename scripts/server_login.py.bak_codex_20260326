@@ -1,0 +1,22 @@
+import asyncio
+from playwright.async_api import async_playwright
+import os
+
+async def manual_login():
+    async with async_playwright() as p:
+        print('正在启动浏览器...')
+        browser = await p.chromium.launch_persistent_context(
+            user_data_dir='/root/.openclaw/workspace/skills/douyin-keyword-search/browser_data',
+            headless=False,
+            args=['--no-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+            viewport={'width': 1920, 'height': 1080}
+        )
+        page = browser.pages[0] if len(browser.pages) > 0 else await browser.new_page()
+        await page.goto('https://www.douyin.com')
+        print('浏览器打开成功！请在 10 分钟内完成扫码/手机号登录...')
+        await asyncio.sleep(600)
+        await browser.close()
+        print('登录窗口已关闭。')
+
+if __name__ == '__main__':
+    asyncio.run(manual_login())

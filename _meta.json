@@ -1,0 +1,5 @@
+{
+  "name": "douyin-keyword-search",
+  "version": "1.0.0",
+  "description": "抖音关键词搜索自动化采集工具，支持验证码自动处理、分页采集、结果持久化"
+}
